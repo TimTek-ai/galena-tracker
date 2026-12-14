@@ -16,7 +16,7 @@ inline const char* compass16(double az) {
   if (i < 0) i += 16;
   return d[i];
 }
-
+  
 struct Pass {
   bool valid = false;
   unsigned long start = 0, peak = 0, end = 0;   // Unix times (UTC)
