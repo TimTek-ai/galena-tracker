@@ -9,7 +9,8 @@
 //     off the rest of the time. If a download fails it retries every 30 min.
 //  3. Shows a countdown to the next ISS pass, then live tracking during it.
 //
-// To redo Wi-Fi setup: hold the BOOT button for 5 seconds while it's running.
+// Short press BOOT: next screen (next pass -> upcoming passes -> world map).
+// Hold BOOT 5 seconds: forget Wi-Fi and run setup again.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -25,6 +26,7 @@
 #include <Fonts/FreeSansBold24pt7b.h>
 #include <math.h>
 #include "orbit.h"
+#include "worldmap.h"
 
 // ---------------- settings ----------------
 const char* SETUP_AP_NAME = "Galena-Setup";
@@ -53,8 +55,15 @@ unsigned long tleDownloadedAt = 0;      // Unix time of last good download
 unsigned long nextUpdateAt = 0;         // Unix time of next planned download
 Pass pass;                              // current or next pass
 unsigned long lastDraw = 0;
+uint32_t lastScreenPress = 0;      // millis() of the last screen change
 int partialCount = 0;
-enum Mode { MODE_NONE, MODE_COUNTDOWN, MODE_LIVE } lastMode = MODE_NONE;
+enum Mode { MODE_NONE, MODE_COUNTDOWN, MODE_LIVE, MODE_PASSES, MODE_MAP } lastMode = MODE_NONE;
+// Screens you can switch between with a short press of BOOT
+enum Screen { SCR_NEXT = 0, SCR_PASSES, SCR_MAP, SCR_COUNT };
+Screen screen = SCR_NEXT;
+Pass upcoming[5];
+int nUpcoming = 0;
+unsigned long upcomingAt = 0;      // when the list was last worked out
 
 // ---------------- small helpers ----------------
 unsigned long nowUnix() { return (unsigned long)time(nullptr); }
@@ -180,6 +189,12 @@ void drawStatusLine(unsigned long now) {
   int16_t x1, y1; uint16_t w, h;
   display.getTextBounds(buf, 0, 286, &x1, &y1, &w, &h);
   display.setCursor(384 - (int)w - x1, 286); display.print(buf);
+  // which screen you're on: 3 small dots in the middle, current one filled
+  for (int i = 0; i < SCR_COUNT; i++) {
+    int x = 188 + i * 12;
+    if (i == (int)screen) display.fillCircle(x, 281, 4, GxEPD_BLACK);
+    else display.drawCircle(x, 281, 4, GxEPD_BLACK);
+  }
 }
 
 void drawCountdown(unsigned long now) {
@@ -281,6 +296,110 @@ void drawLive(unsigned long now) {
   } while (display.nextPage());
 }
 
+
+// ---- screen 2: the next 5 passes ----
+void updateUpcoming(unsigned long now) {
+  nUpcoming = 0;
+  unsigned long t = now;
+  for (int i = 0; i < 5; i++) {
+    Pass p = findPass(sat, t, MIN_PASS_ELEVATION);
+    if (!p.valid) break;
+    upcoming[nUpcoming++] = p;
+    t = p.end + 60;
+  }
+  upcomingAt = now;
+}
+
+void drawPasses(unsigned long now) {
+  if (now - upcomingAt > 600 || nUpcoming == 0) updateUpcoming(now);
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    display.setTextColor(GxEPD_BLACK);
+    display.setFont(&FreeSansBold9pt7b);
+    display.setCursor(16, 26); display.print("UPCOMING PASSES  -  "); display.print(tleName);
+    display.drawLine(16, 36, 384, 36, GxEPD_BLACK);
+    display.setFont(&FreeSans9pt7b);
+    display.setCursor(16, 60);  display.print("Day");
+    display.setCursor(100, 60); display.print("Rises");
+    display.setCursor(180, 60); display.print("Highest");
+    display.setCursor(290, 60); display.print("Direction");
+    display.drawLine(16, 68, 384, 68, GxEPD_BLACK);
+    for (int i = 0; i < nUpcoming; i++) {
+      const Pass& p = upcoming[i];
+      int y = 96 + i * 34;
+      time_t tt = (time_t)p.start; struct tm lt; localtime_r(&tt, &lt);
+      char day[8]; strftime(day, sizeof(day), "%a %d", &lt);
+      char buf[24];
+      display.setFont(i == 0 ? &FreeSansBold9pt7b : &FreeSans9pt7b);
+      display.setCursor(16, y);  display.print(day);
+      display.setCursor(100, y); display.print(localHHMM(p.start));
+      snprintf(buf, sizeof(buf), "%.0f deg", p.maxEl);
+      display.setCursor(180, y); display.print(buf);
+      snprintf(buf, sizeof(buf), "%s > %s", compass16(p.azStart), compass16(p.azEnd));
+      display.setCursor(290, y); display.print(buf);
+    }
+    if (nUpcoming == 0) { display.setCursor(16, 110); display.print("No passes found yet"); }
+    drawStatusLine(now);
+  } while (display.nextPage());
+}
+
+// ---- screen 3: where the ISS is over the Earth right now ----
+void mapXY(double lat, double lon, int& x, int& y) {
+  const int top = 40;
+  x = (int)((lon + 180.0) / 360.0 * WORLDMAP_W);
+  y = top + (int)((WORLDMAP_LAT_TOP - lat) / (WORLDMAP_LAT_TOP - WORLDMAP_LAT_BOTTOM) * WORLDMAP_H);
+}
+
+void drawMap(unsigned long now) {
+  // ground track: 45 min back (solid) and 90 min ahead (dotted), every 2 minutes
+  const int N = 68;
+  int tx[N], ty[N]; bool ok[N];
+  for (int i = 0; i < N; i++) {
+    unsigned long t = now - 45UL * 60UL + (unsigned long)i * 120UL;
+    sat.findsat(t);
+    ok[i] = sat.satLat <= WORLDMAP_LAT_TOP && sat.satLat >= WORLDMAP_LAT_BOTTOM;
+    mapXY(sat.satLat, sat.satLon, tx[i], ty[i]);
+  }
+  sat.findsat(now);
+  double lat = sat.satLat, lon = sat.satLon, altKm = sat.satAlt;
+  double kmh = sqrt(398600.0 / (6371.0 + altKm)) * 3600.0;   // circular-orbit speed
+  int ix, iy; mapXY(lat, lon, ix, iy);
+  int hx, hy; mapXY(homeLat, homeLon, hx, hy);
+
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    display.setTextColor(GxEPD_BLACK);
+    display.setFont(&FreeSansBold9pt7b);
+    display.setCursor(16, 26); display.print(tleName); display.print("  -  WORLD VIEW");
+    display.drawBitmap(0, 40, worldmap, WORLDMAP_W, WORLDMAP_H, GxEPD_BLACK);
+    display.drawRect(0, 40, WORLDMAP_W, WORLDMAP_H, GxEPD_BLACK);
+    for (int i = 0; i < N - 1; i++) {
+      if (!ok[i] || !ok[i + 1] || abs(tx[i + 1] - tx[i]) > 100) continue;   // skip the wrap-around
+      bool past = i < 22;
+      if (past || (i % 2 == 0)) {
+        display.drawLine(tx[i], ty[i], tx[i + 1], ty[i + 1], GxEPD_BLACK);
+        if (past) display.drawLine(tx[i], ty[i] + 1, tx[i + 1], ty[i + 1] + 1, GxEPD_BLACK);
+      }
+    }
+    display.drawRect(hx - 3, hy - 3, 7, 7, GxEPD_BLACK);              // home
+    display.fillCircle(ix, iy, 6, GxEPD_WHITE);
+    display.drawCircle(ix, iy, 6, GxEPD_BLACK);
+    display.fillCircle(ix, iy, 3, GxEPD_BLACK);
+    display.drawCircle(ix, iy, 10, GxEPD_BLACK);
+
+    char buf[48];
+    display.setFont(&FreeSansBold12pt7b);
+    snprintf(buf, sizeof(buf), "%.1f%c  %.1f%c", fabs(lat), lat >= 0 ? 'N' : 'S', fabs(lon), lon >= 0 ? 'E' : 'W');
+    display.setCursor(16, 220); display.print(buf);
+    display.setFont(&FreeSans9pt7b);
+    snprintf(buf, sizeof(buf), "%.0f km up  -  %.0f km/h", altKm, kmh);
+    display.setCursor(16, 246); display.print(buf);
+    display.setCursor(250, 220); display.print("solid = last 45 min");
+    display.setCursor(250, 246); display.print("dots = next 90 min");
+    drawStatusLine(now);
+  } while (display.nextPage());
+}
+
 // ---------------- Wi-Fi, time and data ----------------
 bool connectWifi(uint32_t timeoutMs) {
   WiFi.mode(WIFI_STA);
@@ -353,6 +472,7 @@ void setupOrbit() {
                   localHHMM(pass.start).c_str(), pass.maxEl, localHHMM(pass.end).c_str());
   else
     Serial.println("No pass found in the search window");
+  nUpcoming = 0;          // upcoming-passes list needs working out again
   lastMode = MODE_NONE;   // force a full redraw
 }
 
@@ -429,14 +549,20 @@ void setup() {
 }
 
 void loop() {
-  // hold BOOT for 5 s to forget Wi-Fi and run setup again
+  // BOOT button: short press = next screen, hold 5 s = forget Wi-Fi and run setup again
   if (digitalRead(PIN_BOOT_BUTTON) == LOW) {
     uint32_t t0 = millis();
     while (digitalRead(PIN_BOOT_BUTTON) == LOW && millis() - t0 < 5000) delay(20);
-    if (millis() - t0 >= 5000) {
+    uint32_t held = millis() - t0;
+    if (held >= 5000) {
       drawMessage("Resetting Wi-Fi", "Restarting into setup...");
       WiFiManager wm; wm.resetSettings();
       delay(500); ESP.restart();
+    } else if (held >= 40) {                 // ignore tiny glitches
+      screen = (Screen)((screen + 1) % SCR_COUNT);
+      lastMode = MODE_NONE;                  // force a full redraw of the new screen
+      lastScreenPress = millis();
+      Serial.printf("Screen %d\n", (int)screen);
     }
   }
 
@@ -457,12 +583,23 @@ void loop() {
   if (!haveTle) { delay(500); return; }
   if (!pass.valid || now > pass.end) { setupOrbit(); if (!pass.valid) { delay(1000); return; } }
 
-  Mode mode = (now >= pass.start && now <= pass.end) ? MODE_LIVE : MODE_COUNTDOWN;
   long toStart = (long)pass.start - (long)now;
+  bool passSoon = (toStart <= 60 && now <= pass.end);
+  // jump back to the main screen just before a pass, or after 2 minutes on another screen
+  if (screen != SCR_NEXT && (passSoon || millis() - lastScreenPress > 120000UL)) {
+    screen = SCR_NEXT; lastMode = MODE_NONE;
+  }
+
+  Mode mode;
+  if (screen == SCR_PASSES) mode = MODE_PASSES;
+  else if (screen == SCR_MAP) mode = MODE_MAP;
+  else mode = (now >= pass.start && now <= pass.end) ? MODE_LIVE : MODE_COUNTDOWN;
 
   // how often to redraw (e-ink is slow, so not every second)
   unsigned long every;
   if (mode == MODE_LIVE) every = 5;
+  else if (mode == MODE_PASSES) every = 600;
+  else if (mode == MODE_MAP) every = 60;
   else if (toStart > 600) every = 60;
   else if (toStart > 60) every = 10;
   else every = 1;
@@ -472,7 +609,10 @@ void loop() {
     if (full) { display.setFullWindow(); partialCount = 0; }
     else { display.setPartialWindow(0, 0, 400, 300); partialCount++; }
     display.firstPage();
-    if (mode == MODE_LIVE) drawLive(now); else drawCountdown(now);
+    if (mode == MODE_LIVE) drawLive(now);
+    else if (mode == MODE_PASSES) drawPasses(now);
+    else if (mode == MODE_MAP) drawMap(now);
+    else drawCountdown(now);
     lastDraw = now;
     lastMode = mode;
   }
