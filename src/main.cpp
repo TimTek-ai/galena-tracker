@@ -54,6 +54,7 @@ bool haveTle = false;
 unsigned long tleDownloadedAt = 0;      // Unix time of last good download
 unsigned long nextUpdateAt = 0;         // Unix time of next planned download
 Pass pass;                              // current or next pass
+Pass vpass;                             // next pass you can actually see
 unsigned long lastDraw = 0;
 uint32_t lastScreenPress = 0;      // millis() of the last screen change
 int partialCount = 0;
@@ -198,30 +199,45 @@ void drawStatusLine(unsigned long now) {
 }
 
 void drawCountdown(unsigned long now) {
-  long secs = (long)pass.start - (long)now;
+  // Count down to the next pass you can SEE. If there isn't one in the next
+  // ~10 days, fall back to the next pass of any kind.
+  bool vis = vpass.valid;
+  const Pass& p = vis ? vpass : pass;
+  long secs = (long)(vis ? p.visFrom : p.start) - (long)now;
   do {
     display.fillScreen(GxEPD_WHITE);
     display.setTextColor(GxEPD_BLACK);
     display.setFont(&FreeSansBold9pt7b);
     display.setCursor(16, 26);
-    display.print("NEXT PASS  -  "); display.print(tleName);
+    display.print(vis ? "NEXT VISIBLE PASS  -  " : "NEXT PASS  -  "); display.print(tleName);
     display.drawLine(16, 36, 384, 36, GxEPD_BLACK);
 
     display.setFont(&FreeSans9pt7b);
-    centerText("OVERHEAD IN", 66);
+    centerText(vis ? "YOU CAN SEE IT IN" : "OVERHEAD IN (TOO LIGHT TO SEE)", 66);
     display.setFont(&FreeSansBold24pt7b);
     String c = countdownText(secs);
     centerText(c.c_str(), 118);
     display.drawLine(16, 140, 384, 140, GxEPD_BLACK);
 
     display.setFont(&FreeSans9pt7b);
-    char buf[48];
-    snprintf(buf, sizeof(buf), "Rises   %s   %s", localHHMM(pass.start).c_str(), compass16(pass.azStart));
-    display.setCursor(24, 172); display.print(buf);
-    snprintf(buf, sizeof(buf), "Highest %s   %.0f deg up", localHHMM(pass.peak).c_str(), pass.maxEl);
-    display.setCursor(24, 202); display.print(buf);
-    snprintf(buf, sizeof(buf), "Sets    %s   %s", localHHMM(pass.end).c_str(), compass16(pass.azEnd));
-    display.setCursor(24, 232); display.print(buf);
+    char buf[64];
+    if (vis) {
+      snprintf(buf, sizeof(buf), "Look    %s   %s%s", localHHMM(p.visFrom).c_str(), compass16(p.azVisFrom),
+               p.appearsFromShadow ? "   (out of shadow)" : "");
+      display.setCursor(24, 172); display.print(buf);
+      snprintf(buf, sizeof(buf), "Highest %s   %.0f deg up", localHHMM(p.visPeak).c_str(), p.visMaxEl);
+      display.setCursor(24, 202); display.print(buf);
+      snprintf(buf, sizeof(buf), "Gone    %s   %s%s", localHHMM(p.visTo).c_str(), compass16(p.azVisTo),
+               p.fadesIntoShadow ? "   (into shadow)" : "");
+      display.setCursor(24, 232); display.print(buf);
+    } else {
+      snprintf(buf, sizeof(buf), "Rises   %s   %s", localHHMM(p.start).c_str(), compass16(p.azStart));
+      display.setCursor(24, 172); display.print(buf);
+      snprintf(buf, sizeof(buf), "Highest %s   %.0f deg up", localHHMM(p.peak).c_str(), p.maxEl);
+      display.setCursor(24, 202); display.print(buf);
+      snprintf(buf, sizeof(buf), "Sets    %s   %s", localHHMM(p.end).c_str(), compass16(p.azEnd));
+      display.setCursor(24, 232); display.print(buf);
+    }
     drawStatusLine(now);
   } while (display.nextPage());
 }
@@ -237,6 +253,7 @@ void drawLive(unsigned long now) {
   // current position
   sat.findsat(now);
   double az = sat.satAz, el = sat.satEl, altKm = sat.satAlt;
+  int visNow = sat.satVis;   // -2 below horizon, -1 sky too bright, <500 in shadow, else lit
   // pass path points (computed before drawing; findsat changes sat's state)
   const int N = 24;
   int px[N], py[N];
@@ -293,6 +310,15 @@ void drawLive(unsigned long now) {
     display.drawLine(16, 262, 384, 262, GxEPD_BLACK);
     display.setCursor(16, 286);
     display.print("Pass ends in "); display.print(countdownText(left));
+    // can you see it right now? (and why not)
+    const char* why;
+    if (el < VIS_MIN_EL) why = "low - near horizon";
+    else if (visNow == -1) why = "sky too bright";
+    else if (visNow < 500) why = "in Earth's shadow";
+    else why = "LOOK UP - visible";
+    int16_t x1, y1; uint16_t w, h;
+    display.getTextBounds(why, 0, 286, &x1, &y1, &w, &h);
+    display.setCursor(384 - (int)w - x1, 286); display.print(why);
   } while (display.nextPage());
 }
 
@@ -316,13 +342,15 @@ void drawPasses(unsigned long now) {
     display.fillScreen(GxEPD_WHITE);
     display.setTextColor(GxEPD_BLACK);
     display.setFont(&FreeSansBold9pt7b);
-    display.setCursor(16, 26); display.print("UPCOMING PASSES  -  "); display.print(tleName);
-    display.drawLine(16, 36, 384, 36, GxEPD_BLACK);
+    display.setCursor(16, 26); display.print("UPCOMING PASSES");
     display.setFont(&FreeSans9pt7b);
+    display.fillRect(228, 14, 18, 14, GxEPD_BLACK);               // legend
+    display.setCursor(252, 26); display.print("= you can see it");
+    display.drawLine(16, 36, 384, 36, GxEPD_BLACK);
     display.setCursor(16, 60);  display.print("Day");
     display.setCursor(100, 60); display.print("Rises");
     display.setCursor(180, 60); display.print("Highest");
-    display.setCursor(290, 60); display.print("Direction");
+    display.setCursor(276, 60); display.print("Direction");
     display.drawLine(16, 68, 384, 68, GxEPD_BLACK);
     for (int i = 0; i < nUpcoming; i++) {
       const Pass& p = upcoming[i];
@@ -330,13 +358,18 @@ void drawPasses(unsigned long now) {
       time_t tt = (time_t)p.start; struct tm lt; localtime_r(&tt, &lt);
       char day[8]; strftime(day, sizeof(day), "%a %d", &lt);
       char buf[24];
+      if (p.visible()) {                                            // white on black
+        display.fillRect(12, y - 20, 376, 29, GxEPD_BLACK);
+        display.setTextColor(GxEPD_WHITE);
+      }
       display.setFont(i == 0 ? &FreeSansBold9pt7b : &FreeSans9pt7b);
       display.setCursor(16, y);  display.print(day);
       display.setCursor(100, y); display.print(localHHMM(p.start));
       snprintf(buf, sizeof(buf), "%.0f deg", p.maxEl);
       display.setCursor(180, y); display.print(buf);
       snprintf(buf, sizeof(buf), "%s > %s", compass16(p.azStart), compass16(p.azEnd));
-      display.setCursor(290, y); display.print(buf);
+      display.setCursor(276, y); display.print(buf);
+      display.setTextColor(GxEPD_BLACK);
     }
     if (nUpcoming == 0) { display.setCursor(16, 110); display.print("No passes found yet"); }
     drawStatusLine(now);
@@ -381,7 +414,10 @@ void drawMap(unsigned long now) {
         if (past) display.drawLine(tx[i], ty[i] + 1, tx[i + 1], ty[i + 1] + 1, GxEPD_BLACK);
       }
     }
-    display.drawRect(hx - 3, hy - 3, 7, 7, GxEPD_BLACK);              // home
+    display.fillRect(hx - 5, hy - 5, 11, 11, GxEPD_WHITE);            // home: a bold box
+    display.drawRect(hx - 5, hy - 5, 11, 11, GxEPD_BLACK);
+    display.drawRect(hx - 4, hy - 4, 9, 9, GxEPD_BLACK);
+    display.fillRect(hx - 1, hy - 1, 3, 3, GxEPD_BLACK);
     display.fillCircle(ix, iy, 6, GxEPD_WHITE);
     display.drawCircle(ix, iy, 6, GxEPD_BLACK);
     display.fillCircle(ix, iy, 3, GxEPD_BLACK);
@@ -472,6 +508,18 @@ void setupOrbit() {
                   localHHMM(pass.start).c_str(), pass.maxEl, localHHMM(pass.end).c_str());
   else
     Serial.println("No pass found in the search window");
+  vpass = Pass();
+  if (pass.valid) {
+    uint32_t t0 = millis();
+    vpass = findPass(sat, nowUnix(), MIN_PASS_ELEVATION, true, 70);   // ~10 days ahead
+    if (vpass.valid)
+      Serial.printf("Next VISIBLE pass: %s %s, %.0f deg, gone %s (search took %lu ms)\n",
+                    localHHMM(vpass.visFrom).c_str(), compass16(vpass.azVisFrom), vpass.visMaxEl,
+                    localHHMM(vpass.visTo).c_str(), (unsigned long)(millis() - t0));
+    else
+      Serial.printf("No visible pass in the next 10 days (search took %lu ms)\n",
+                    (unsigned long)(millis() - t0));
+  }
   nUpcoming = 0;          // upcoming-passes list needs working out again
   lastMode = MODE_NONE;   // force a full redraw
 }
@@ -600,9 +648,13 @@ void loop() {
   if (mode == MODE_LIVE) every = 5;
   else if (mode == MODE_PASSES) every = 600;
   else if (mode == MODE_MAP) every = 60;
-  else if (toStart > 600) every = 60;
-  else if (toStart > 60) every = 10;
-  else every = 1;
+  else {
+    // countdown: tick faster as the pass you're waiting for gets close
+    long toTarget = vpass.valid ? (long)vpass.visFrom - (long)now : toStart;
+    if (toTarget > 600) every = 60;
+    else if (toTarget > 60) every = 10;
+    else every = 1;
+  }
 
   bool full = (mode != lastMode) || partialCount >= 40;
   if (full || now - lastDraw >= every) {
