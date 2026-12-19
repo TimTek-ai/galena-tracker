@@ -55,7 +55,7 @@ const int PIN_ENC_CLK = 4, PIN_ENC_DT = 5, PIN_ENC_SW = 6;   // KY-040 knob
 const int PIN_BUZZER = 15;                                    // passive buzzer module (I/O pin)
 
 // Knob settings - change these if it feels wrong:
-const int ENC_STEPS_PER_CLICK = 1;   // needs 2 clicks per screen? leave 1. One click jumps 2 screens? set 2
+const int ENC_STEPS_PER_CLICK = 1;   // one click jumps 2 screens? set 2
 const bool ENC_REVERSE = false;      // turning clockwise goes backwards? set true
 // No chimes at night (24-hour clock): from QUIET_FROM:00 until QUIET_TO:00
 const int QUIET_FROM = 23, QUIET_TO = 6;
@@ -944,18 +944,30 @@ bool downloadTle() {
 
 
 // ---------------- knob and buzzer ----------------
-// The knob has two signal pins, CLK and DT. Each click makes CLK drop from
-// on to off once; at that moment DT is on for one direction, off for the
-// other. An interrupt catches the drop even while the screen is redrawing,
-// and drops less than 3 ms apart are ignored (switch contacts "bounce").
+// The knob has two signal pins, CLK and DT. Turning one click takes them
+// through four on/off combinations in a fixed order; the order tells us the
+// direction. This "state machine" only counts a click once all four steps have
+// happened in a valid order, so contact bounce (a switch flickering on/off for a
+// few milliseconds) can't add or cancel clicks. An interrupt on both pins
+// catches every change, even while the screen is redrawing.
+// (Full-step table after Ben Buxton's rotary encoder decoder.)
 volatile int32_t encCount = 0;
+volatile uint8_t encState = 0;
 void IRAM_ATTR encISR() {
-  static uint32_t lastUs = 0;
-  uint32_t t = micros();
-  if (t - lastUs < 3000) return;
-  lastUs = t;
-  if (digitalRead(PIN_ENC_CLK) != LOW) return;     // only the on->off drop
-  encCount += digitalRead(PIN_ENC_DT) ? 1 : -1;
+  enum : uint8_t { S0, CW_FINAL, CW_BEGIN, CW_NEXT, CCW_BEGIN, CCW_FINAL, CCW_NEXT, CW = 0x10, CCW = 0x20 };
+  static const uint8_t table[7][4] = {
+    {S0,       CW_BEGIN,  CCW_BEGIN, S0},
+    {CW_NEXT,  S0,        CW_FINAL,  S0 | CW},
+    {CW_NEXT,  CW_BEGIN,  S0,        S0},
+    {CW_NEXT,  CW_BEGIN,  CW_FINAL,  S0},
+    {CCW_NEXT, S0,        CCW_BEGIN, S0},
+    {CCW_NEXT, CCW_FINAL, S0,        S0 | CCW},
+    {CCW_NEXT, CCW_FINAL, CCW_BEGIN, S0},
+  };
+  uint8_t pins = (digitalRead(PIN_ENC_CLK) << 1) | digitalRead(PIN_ENC_DT);
+  encState = table[encState & 0x0F][pins];
+  if ((encState & 0x30) == CW) encCount++;
+  else if ((encState & 0x30) == CCW) encCount--;
 }
 
 // whole clicks turned since last time (+ clockwise, - anticlockwise)
@@ -971,7 +983,8 @@ void setupKnob() {
   pinMode(PIN_ENC_CLK, INPUT_PULLUP);
   pinMode(PIN_ENC_DT, INPUT_PULLUP);
   pinMode(PIN_ENC_SW, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(PIN_ENC_CLK), encISR, FALLING);
+  attachInterrupt(digitalPinToInterrupt(PIN_ENC_CLK), encISR, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(PIN_ENC_DT), encISR, CHANGE);
 }
 
 // Buzzer. When silent the pin is left floating (INPUT): that switches the
