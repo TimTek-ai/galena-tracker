@@ -15,6 +15,8 @@
 // Short press BOOT: next screen (next pass -> upcoming passes -> world map ->
 // satellites above you -> planets and stars).
 // Hold BOOT 5 seconds: forget Wi-Fi and run setup again.
+// Knob: turn to change screen, press to mute / unmute the chimes.
+// Buzzer: chimes 5 minutes before a pass you can see, and again when it appears.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -49,6 +51,14 @@ const double DEFAULT_LAT = 51.652, DEFAULT_LON = -0.081, DEFAULT_ALT_M = 30;
 const int PIN_CS = 10, PIN_DC = 9, PIN_RST = 8, PIN_BUSY = 7;
 const int PIN_SCK = 12, PIN_MOSI = 11;
 const int PIN_BOOT_BUTTON = 0;
+const int PIN_ENC_CLK = 4, PIN_ENC_DT = 5, PIN_ENC_SW = 6;   // KY-040 knob
+const int PIN_BUZZER = 15;                                    // passive buzzer module (I/O pin)
+
+// Knob settings - change these if it feels wrong:
+const int ENC_STEPS_PER_CLICK = 1;   // needs 2 clicks per screen? leave 1. One click jumps 2 screens? set 2
+const bool ENC_REVERSE = false;      // turning clockwise goes backwards? set true
+// No chimes at night (24-hour clock): from QUIET_FROM:00 until QUIET_TO:00
+const int QUIET_FROM = 23, QUIET_TO = 6;
 
 GxEPD2_BW<GxEPD2_420_GDEY042T81, GxEPD2_420_GDEY042T81::HEIGHT>
     display(GxEPD2_420_GDEY042T81(PIN_CS, PIN_DC, PIN_RST, PIN_BUSY));
@@ -67,6 +77,8 @@ Pass pass;                              // current or next pass
 Pass vpass;                             // next pass you can actually see
 unsigned long lastDraw = 0;
 uint32_t lastScreenPress = 0;      // millis() of the last screen change
+bool muted = false;                // chimes off (knob press toggles, saved)
+bool fastSwitch = false;           // knob turn: quick partial refresh instead of a full flash
 int partialCount = 0;
 enum Mode { MODE_NONE, MODE_COUNTDOWN, MODE_LIVE, MODE_PASSES, MODE_MAP, MODE_SATS, MODE_SKY } lastMode = MODE_NONE;
 // Screens you can switch between with a short press of BOOT
@@ -138,6 +150,7 @@ void loadSaved() {
   String b = prefs.getString("l2", "");
   tleDownloadedAt = prefs.getULong("tleAt", 0);
   satDownloadedAt = prefs.getULong("satAt", 0);
+  muted = prefs.getBool("mute", false);
   prefs.end();
   strlcpy(tleName, n.c_str(), sizeof(tleName));
   strlcpy(tle1, a.c_str(), sizeof(tle1));
@@ -206,13 +219,19 @@ void drawStatusLine(unsigned long now) {
            fabs(homeLon), homeLon >= 0 ? 'E' : 'W');
   display.setCursor(16, 286); display.print(buf);
   long ageH = haveTle && tleDownloadedAt ? (long)(now - tleDownloadedAt) / 3600 : -1;
-  if (ageH > 72) snprintf(buf, sizeof(buf), "OFFLINE - data %ldd old", ageH / 24);
+  if (ageH > 72) snprintf(buf, sizeof(buf), "data %ldd old", ageH / 24);
   else if (ageH >= 0) snprintf(buf, sizeof(buf), "data %ldh old", ageH);
   else snprintf(buf, sizeof(buf), "no data yet");
   int16_t x1, y1; uint16_t w, h;
   display.getTextBounds(buf, 0, 286, &x1, &y1, &w, &h);
   display.setCursor(384 - (int)w - x1, 286); display.print(buf);
-  // which screen you're on: 3 small dots in the middle, current one filled
+  if (muted) {                      // small speaker with a cross = chimes are off
+    display.fillRect(142, 277, 4, 8, GxEPD_BLACK);
+    display.fillTriangle(145, 281, 152, 274, 152, 288, GxEPD_BLACK);
+    display.drawLine(155, 277, 162, 285, GxEPD_BLACK);
+    display.drawLine(155, 285, 162, 277, GxEPD_BLACK);
+  }
+  // which screen you're on: small dots in the middle, current one filled
   for (int i = 0; i < SCR_COUNT; i++) {
     int x = 200 - (SCR_COUNT - 1) * 6 + i * 12;
     if (i == (int)screen) display.fillCircle(x, 281, 4, GxEPD_BLACK);
@@ -923,6 +942,73 @@ bool downloadTle() {
   return true;
 }
 
+
+// ---------------- knob and buzzer ----------------
+// The knob has two signal pins, CLK and DT. Each click makes CLK drop from
+// on to off once; at that moment DT is on for one direction, off for the
+// other. An interrupt catches the drop even while the screen is redrawing,
+// and drops less than 3 ms apart are ignored (switch contacts "bounce").
+volatile int32_t encCount = 0;
+void IRAM_ATTR encISR() {
+  static uint32_t lastUs = 0;
+  uint32_t t = micros();
+  if (t - lastUs < 3000) return;
+  lastUs = t;
+  if (digitalRead(PIN_ENC_CLK) != LOW) return;     // only the on->off drop
+  encCount += digitalRead(PIN_ENC_DT) ? 1 : -1;
+}
+
+// whole clicks turned since last time (+ clockwise, - anticlockwise)
+int takeKnobClicks() {
+  static int32_t used = 0;
+  int32_t c = encCount;
+  int clicks = (c - used) / ENC_STEPS_PER_CLICK;
+  used += clicks * ENC_STEPS_PER_CLICK;
+  return ENC_REVERSE ? -clicks : clicks;
+}
+
+void setupKnob() {
+  pinMode(PIN_ENC_CLK, INPUT_PULLUP);
+  pinMode(PIN_ENC_DT, INPUT_PULLUP);
+  pinMode(PIN_ENC_SW, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(PIN_ENC_CLK), encISR, FALLING);
+}
+
+// Buzzer. When silent the pin is left floating (INPUT): that switches the
+// module's little transistor off whichever way round it's built, so no current
+// flows through the buzzer while it's quiet.
+void buzzerOff() { noTone(PIN_BUZZER); pinMode(PIN_BUZZER, INPUT); }
+void beep(int freq, int ms) { tone(PIN_BUZZER, freq); delay(ms); noTone(PIN_BUZZER); delay(25); }
+
+bool quietHours(unsigned long t) {
+  time_t tt = t; struct tm lt; localtime_r(&tt, &lt);
+  return QUIET_FROM > QUIET_TO ? (lt.tm_hour >= QUIET_FROM || lt.tm_hour < QUIET_TO)
+                               : (lt.tm_hour >= QUIET_FROM && lt.tm_hour < QUIET_TO);
+}
+
+void chimeSoon()   { beep(1319, 120); beep(1760, 180); delay(250); beep(1319, 120); beep(1760, 180); buzzerOff(); }
+void chimeLookUp() { beep(1319, 110); beep(1568, 110); beep(2093, 300); buzzerOff(); }
+void chimeHello()  { beep(1568, 60); beep(2093, 90); buzzerOff(); }
+
+// press the knob: mute / unmute (remembered after a restart)
+void toggleMute() {
+  if (!muted) { beep(880, 120); buzzerOff(); }     // a low blip as it goes quiet
+  muted = !muted;
+  if (!muted) chimeHello();
+  prefs.begin("galena", false); prefs.putBool("mute", muted); prefs.end();
+  Serial.printf("Chimes %s\n", muted ? "muted" : "on");
+  lastDraw = 0;                                    // redraw soon to show/hide the mute icon
+}
+
+// called every loop: chime 5 minutes before a visible pass, and as it appears
+void checkChimes(unsigned long now) {
+  static unsigned long chimedSoon = 0, chimedNow = 0;
+  if (!vpass.valid || muted || quietHours(now)) return;
+  long toVis = (long)vpass.visFrom - (long)now;
+  if (toVis <= 300 && toVis > 200 && chimedSoon != vpass.visFrom) { chimedSoon = vpass.visFrom; chimeSoon(); }
+  if (toVis <= 0 && toVis > -90 && chimedNow != vpass.visFrom) { chimedNow = vpass.visFrom; chimeLookUp(); }
+}
+
 void setupOrbit() {
   if (!haveTle) return;
   sat.site(homeLat, homeLon, DEFAULT_ALT_M);
@@ -970,12 +1056,15 @@ void setup() {
   Serial.println("\nGalena: booting");
   randomSeed(esp_random());
   pinMode(PIN_BOOT_BUTTON, INPUT_PULLUP);
+  buzzerOff();
+  setupKnob();
 
   SPI.begin(PIN_SCK, -1, PIN_MOSI, PIN_CS);
   display.init(115200, true, 2, false);
   display.setRotation(0);
   loadSaved();
   setenv("TZ", TZ_UK, 1); tzset();
+  if (!muted) chimeHello();          // a quick "hello" so you know the buzzer works
 
   // room for every active satellite in PSRAM, and a background task on core 0
   satLock = xSemaphoreCreateMutex();
@@ -1016,8 +1105,12 @@ void setup() {
     }
   }
 
-  if (online) {
-    syncTime();
+  if (online && !syncTime()) {      // connected, but no clock yet: don't download until it's set
+    wifiOff();
+    online = false;
+    nextUpdateAt = 0;
+    nextSatTry = 1;
+  } else if (online) {
     bool stale = !haveTle || nowUnix() - tleDownloadedAt > 24UL * 3600UL;
     bool ok = !stale || downloadTle();
     downloadSatsIfAllowed();          // every satellite, for screen 4 (Wi-Fi is on anyway)
@@ -1052,11 +1145,28 @@ void loop() {
     }
   }
 
+  // knob: turn = change screen (quick refresh), press = mute / unmute
+  int clicks = takeKnobClicks();
+  if (clicks) {
+    if (!muted) { beep(2400, 8); buzzerOff(); }   // tiny tick: the ESP32 felt the click
+    screen = (Screen)((((int)screen + clicks) % SCR_COUNT + SCR_COUNT) % SCR_COUNT);
+    lastMode = MODE_NONE; fastSwitch = true;
+    lastScreenPress = millis();
+    Serial.printf("Knob %+d -> screen %d\n", clicks, (int)screen);
+  }
+  if (digitalRead(PIN_ENC_SW) == LOW) {
+    delay(30);                                  // ignore contact bounce
+    if (digitalRead(PIN_ENC_SW) == LOW) {
+      toggleMute();
+      while (digitalRead(PIN_ENC_SW) == LOW) delay(10);
+    }
+  }
+
   if (!timeIsSet()) {
     static uint32_t lastTry = 0;
     if (millis() - lastTry > 30UL * 60UL * 1000UL || lastTry == 0) {
       lastTry = millis();
-      if (connectWifi(20000)) { syncTime(); if (!haveTle) downloadTle(); }
+      if (connectWifi(20000)) syncTime();    // downloads wait until the clock is set
       wifiOff();
       setupOrbit();
     }
@@ -1065,6 +1175,8 @@ void loop() {
   }
 
   unsigned long now = nowUnix();
+  if (tleDownloadedAt && tleDownloadedAt < 1700000000UL) { tleDownloadedAt = now; saveTle(); }
+  if (satDownloadedAt && satDownloadedAt < 1700000000UL) { satDownloadedAt = now; saveSatTime(); }
   if (now >= nextUpdateAt) runUpdate();
   if (nextSatTry && now >= nextSatTry) {      // nightly list of every satellite
     if (satDownloadedAt && now - satDownloadedAt < CELESTRAK_MIN_GAP) {
@@ -1084,6 +1196,7 @@ void loop() {
   if (screen != SCR_NEXT && (passSoon || millis() - lastScreenPress > 120000UL)) {
     screen = SCR_NEXT; lastMode = MODE_NONE;
   }
+  checkChimes(now);
 
   Mode mode;
   if (screen == SCR_PASSES) mode = MODE_PASSES;
@@ -1107,8 +1220,11 @@ void loop() {
     else every = 1;
   }
 
-  bool full = (mode != lastMode) || partialCount >= 40;
-  if (full || now - lastDraw >= every) {
+  // a new screen gets a full (flashing) refresh, except knob turns, which use the
+  // quick refresh; a full one is still done every 40 quick ones to clear ghosting
+  bool changed = (mode != lastMode);
+  bool full = (changed && !fastSwitch) || partialCount >= 40;
+  if (full || changed || now - lastDraw >= every) {   // a new screen always draws straight away
     if (full) { display.setFullWindow(); partialCount = 0; }
     else { display.setPartialWindow(0, 0, 400, 300); partialCount++; }
     display.firstPage();
@@ -1120,6 +1236,7 @@ void loop() {
     else drawCountdown(now);
     lastDraw = now;
     lastMode = mode;
+    fastSwitch = false;
   }
   delay(100);
 }
